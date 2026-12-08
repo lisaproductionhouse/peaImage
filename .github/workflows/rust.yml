@@ -5,18 +5,22 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
-  workflow_dispatch: # Cho phép bạn bấm nút chạy build thủ công bất cứ lúc nào
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
+  VCPKG_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
 
 jobs:
   build:
-    runs-on: windows-latest # Đổi sang môi trường Windows để xuất file .exe
+    runs-on: windows-latest
 
     steps:
     - name: Tải mã nguồn
       uses: actions/checkout@v4
+
+    - name: Cài đặt thư viện tĩnh libheif và rlottie qua vcpkg
+      run: vcpkg install "libheif[core,libde265]:x64-windows-static-md" rlottie:x64-windows-static-md
 
     - name: Build bản Release (.exe)
       run: cargo build --release --verbose
@@ -24,5 +28,5 @@ jobs:
     - name: Đóng gói file .exe để tải về
       uses: actions/upload-artifact@v4
       with:
-        name: pealmage-windows-exe
+        name: peaImage-windows-exe
         path: target/release/*.exe
