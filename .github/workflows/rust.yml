@@ -1,0 +1,28 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch: # Cho phép bạn bấm nút chạy build thủ công bất cứ lúc nào
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest # Đổi sang môi trường Windows để xuất file .exe
+
+    steps:
+    - name: Tải mã nguồn
+      uses: actions/checkout@v4
+
+    - name: Build bản Release (.exe)
+      run: cargo build --release --verbose
+
+    - name: Đóng gói file .exe để tải về
+      uses: actions/upload-artifact@v4
+      with:
+        name: pealmage-windows-exe
+        path: target/release/*.exe
