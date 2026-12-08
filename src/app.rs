@@ -2282,6 +2282,87 @@ impl App {
         }
     }
 
+    /// Move the current image into a "trash" folder beside it and show the next one. No
+    /// question asked and nothing deleted. Built like `delete_current`: the same shared-list
+    /// fast path and the same list update, but the file goes to a folder, not the Recycle Bin.
+    fn trash_current(&mut self) {
+        let Some(e) = self.cur_entry() else { return };
+        let Entry::File(p) = &e else {
+            self.msg("This image is inside a compressed file and can't be moved alone.");
+            return;
+        };
+        // A folder list shared through the master: show the next image now, and move the
+        // file and update the list on another thread (see `delete_current`).
+        let shared = self.playlist.as_ref().is_some_and(|pl| {
+            !pl.rev && pl.entries.len() > 1 && matches!(source::held(&pl.container), Ok(Some((l, _))) if Arc::ptr_eq(&l, &pl.entries))
+        });
+        if shared {
+            let Some(pl) = &self.playlist else { return };
+            let (dir, at, n) = (pl.container.clone(), pl.index, pl.entries.len());
+            self.cache.borrow_mut().remove(&e);
+            // the next image takes the moved one's place, without a slide
+            self.go_to(if at + 1 < n { at + 1 } else { at - 1 });
+            self.slide = None;
+            self.msg(format!("Moved to trash folder: {}", e.name()));
+            let proxy = self.proxy.clone();
+            let path = p.clone();
+            std::thread::spawn(move || {
+                let _ = proxy.send_event(match Self::move_into_trash_dir(&path) {
+                    Ok(_) => {
+                        source::remove_polled(&dir, &e);
+                        UserEvent::Polled
+                    }
+                    // the event only carries a message to show; it is not specific to deletes
+                    Err(err) => UserEvent::DeleteFailed(format!("Move to trash failed: {err}")),
+                });
+            });
+            return;
+        }
+        match Self::move_into_trash_dir(p) {
+            Ok(_) => {
+                self.remove_current_from_list();
+                self.msg(format!("Moved to trash folder: {}", e.name()));
+            }
+            Err(err) => self.msg(format!("Move to trash failed: {err}")),
+        }
+    }
+
+    /// Move `p` into a "trash" folder beside it (made when missing) and return the new path.
+    /// A name already taken there is never replaced: the file becomes "name (1).ext",
+    /// "name (2).ext", and so on.
+    fn move_into_trash_dir(p: &Path) -> std::io::Result<PathBuf> {
+        let dir = p.parent().unwrap_or(Path::new(".")).join("trash");
+        std::fs::create_dir_all(&dir)?;
+        let name = p.file_name().ok_or_else(|| std::io::Error::other("no file name"))?;
+        let stem = p.file_stem().unwrap_or(name);
+        let mut n = 0u32;
+        loop {
+            let mut file = stem.to_os_string();
+            if n > 0 {
+                file.push(format!(" ({n})"));
+            }
+            if let Some(ext) = p.extension() {
+                file.push(".");
+                file.push(ext);
+            }
+            let dst = dir.join(file);
+            // create_new claims the name or fails, so a file already in trash is never
+            // replaced; the rename then lands on our own empty placeholder
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&dst) {
+                Ok(f) => {
+                    drop(f);
+                    let r = std::fs::rename(p, &dst);
+                    if r.is_err() {
+                        let _ = std::fs::remove_file(&dst);
+                    }
+                    return r.map(|_| dst);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn reveal(&mut self) {
         let Some(e) = self.cur_entry() else { return };
         let p = e.fs_path().to_path_buf();
@@ -5300,6 +5381,7 @@ impl App {
             "copy1" => self.to_photo_folder(1, false),
             "move1" => self.to_photo_folder(1, true),
             "copy2" => self.to_photo_folder(2, false),
+            "trashdir" => self.trash_current(),
             "pfset" => self.open_settings(el, settings::TABS.len() - 1),
             "pfopen" => {
                 let p = PathBuf::from(&self.cfg.photo_folder1);
@@ -6514,5 +6596,37 @@ mod key_name_tests {
         } else {
             assert_eq!(k, "Ctrl+Alt+PgDn  Ctrl+Shift+F  Alt+Arrows  \\");
         }
+    }
+}
+
+#[cfg(test)]
+mod trash_dir_tests {
+    use super::App;
+
+    #[test]
+    fn moves_into_trash_and_numbers_a_clash() {
+        let d = std::env::temp_dir().join(format!("ark-trashdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let a = d.join("a.png");
+        // first move: the folder is made and the name kept
+        std::fs::write(&a, b"1").unwrap();
+        let t1 = App::move_into_trash_dir(&a).unwrap();
+        assert_eq!(t1, d.join("trash").join("a.png"));
+        assert!(!a.exists());
+        // the same name again: numbered, and the file already there stays as it was
+        std::fs::write(&a, b"2").unwrap();
+        let t2 = App::move_into_trash_dir(&a).unwrap();
+        assert_eq!(t2, d.join("trash").join("a (1).png"));
+        std::fs::write(&a, b"3").unwrap();
+        let t3 = App::move_into_trash_dir(&a).unwrap();
+        assert_eq!(t3, d.join("trash").join("a (2).png"));
+        assert_eq!(std::fs::read(&t1).unwrap(), b"1");
+        assert_eq!(std::fs::read(&t2).unwrap(), b"2");
+        assert_eq!(std::fs::read(&t3).unwrap(), b"3");
+        // a file that is gone is an error and leaves no placeholder behind
+        assert!(App::move_into_trash_dir(&a).is_err());
+        assert_eq!(std::fs::read_dir(d.join("trash")).unwrap().count(), 3);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
