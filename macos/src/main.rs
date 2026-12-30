@@ -30,6 +30,9 @@ mod lottie;
 mod master;
 mod picker;
 mod psd_fast;
+mod rename;
+#[cfg(target_os = "macos")]
+mod coretext;
 mod render;
 mod res2d;
 mod reveal;
@@ -215,6 +218,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     mac::hook_open_files(proxy.clone());
     mac::route_pinches();
+    mac::test_mouse();
     if let Some(l) = listener {
         ipc::serve(l, proxy.clone());
     }

@@ -2,6 +2,7 @@
 //! Style: dark surfaces, the slate text ramp, Geist / Figtree / Geist Mono, 14/20 rows, 4 px grid.
 
 use crate::icons::Icon;
+use crate::rename::Field;
 use crate::render::{mix, Canvas};
 use crate::text::{Face, Text};
 
@@ -293,13 +294,15 @@ fn fit_middle(t: &mut Text, face: Face, s: &str, px: f32, max: f32) -> String {
     if width(t, face, s, px) <= max {
         return s.to_string();
     }
-    let chars: Vec<char> = s.chars().collect();
+    // whole letters: a cut inside one left a vowel sign on its own
+    use unicode_segmentation::UnicodeSegmentation;
+    let chars: Vec<&str> = s.graphemes(true).collect();
     let (mut lo, mut hi) = (0usize, chars.len());
     // largest k such that keeping k chars (split front/back) fits
     while lo < hi {
         let k = (lo + hi + 1) / 2;
-        let front: String = chars[..k / 2 + k % 2].iter().collect();
-        let back: String = chars[chars.len() - k / 2..].iter().collect();
+        let front: String = chars[..k / 2 + k % 2].concat();
+        let back: String = chars[chars.len() - k / 2..].concat();
         if width(t, face, &format!("{front}…{back}"), px) <= max {
             lo = k;
         } else {
@@ -307,8 +310,8 @@ fn fit_middle(t: &mut Text, face: Face, s: &str, px: f32, max: f32) -> String {
         }
     }
     let k = lo;
-    let front: String = chars[..k / 2 + k % 2].iter().collect();
-    let back: String = chars[chars.len() - k / 2..].iter().collect();
+    let front: String = chars[..k / 2 + k % 2].concat();
+    let back: String = chars[chars.len() - k / 2..].concat();
     format!("{front}…{back}")
 }
 
@@ -359,7 +362,7 @@ pub fn info_card(c: &mut Canvas, t: &mut Text, x: f32, y: f32, sf: f32, title: &
 
 /// The empty state's three actions: hit id, icon, label, hotkey.
 pub const EMPTY_ACTIONS: [(&str, Icon, &str, &str); 3] = [
-    ("empty_file", Icon::FileText, "Open a file", "F2"),
+    ("empty_file", Icon::FileText, "Open a file", "Ctrl+O"),
     ("empty_folder", Icon::FolderOpen, "Open a folder", "F"),
     ("empty_help", Icon::Keyboard, "Show hotkeys", "F1"),
 ];
@@ -398,12 +401,13 @@ pub fn empty_card(c: &mut Canvas, t: &mut Text, cw: f32, ch: f32, sf: f32, hover
         crate::icons::draw(c, *icon, x0 + isz / 2.0, mid, isz, col);
         line(c, t, Face::Regular, x0 + isz + d(8.0), lt, label, (d(BODY.0), d(BODY.1)), col);
         // key chip: 24 px tall, centred in the row
+        let key = crate::app::key_names(key);
         let kpx = d(LABEL.0);
-        let kw = width(t, Face::Mono, key, kpx) + d(16.0);
+        let kw = width(t, Face::Mono, &key, kpx) + d(16.0);
         let kx = x0 + inner - kw;
         let ky = top + d((row - 24.0) / 2.0);
         c.fill_rrect(kx, ky, kw, d(24.0), d(4.0), LINE, 1.0);
-        line(c, t, Face::Mono, kx + d(8.0), ky + d(4.0), key, (kpx, d(LABEL.1)), SLATE200);
+        line(c, t, Face::Mono, kx + d(8.0), ky + d(4.0), &key, (kpx, d(LABEL.1)), SLATE200);
         rects.push((rx, top, rx + rw, top + d(row)));
         top += d(row + gap);
     }
@@ -442,9 +446,11 @@ pub fn message_card(c: &mut Canvas, t: &mut Text, sf: f32, lines: &[String], at:
 /// A modal card over a dimmed window: title, body lines, buttons on the right (the first
 /// is primary). Returns each button's rectangle (x0, y0, x1, y1), in button order.
 /// Fades in over 250 ms: `alpha` 0-1 blends the finished card over the frame below it.
-pub fn modal_card(c: &mut Canvas, t: &mut Text, sf: f32, title: &str, body: &[String], buttons: &[&str], hover: Option<usize>, alpha: f32) -> Vec<(f32, f32, f32, f32)> {
+/// With a `field` (the Rename window) a text field takes the place of the body lines.
+#[allow(clippy::too_many_arguments)]
+pub fn modal_card(c: &mut Canvas, t: &mut Text, sf: f32, title: &str, body: &[String], field: Option<&mut Field>, buttons: &[&str], hover: Option<usize>, alpha: f32) -> Vec<(f32, f32, f32, f32)> {
     let below = (alpha < 1.0).then(|| c.buf.to_vec());
-    let rects = modal_card_solid(c, t, sf, title, body, buttons, hover);
+    let rects = modal_card_solid(c, t, sf, title, body, field, buttons, hover);
     if let Some(below) = below {
         let k = (alpha.clamp(0.0, 1.0) * 255.0) as u32;
         // only the pixels the card drew: mixing the whole screen cost about 40 ms a
@@ -502,24 +508,118 @@ fn modal_icon(label: &str) -> Option<crate::icons::Icon> {
         "Cancel" | "Close" => Icon::Close,
         "Install" => Icon::Download,
         "Reinstall" => Icon::RotateCw2,
+        "Rename" => Icon::Pencil,
         _ => return None,
     })
 }
 
-fn modal_card_solid(c: &mut Canvas, t: &mut Text, sf: f32, title: &str, body: &[String], buttons: &[&str], hover: Option<usize>) -> Vec<(f32, f32, f32, f32)> {
+/// A one-line text field, 32 px high as the buttons: accent edge, 8 px inset, the
+/// selection behind the text, the caret. Keeps the caret in view, and notes where each
+/// shown character sits for the mouse.
+fn text_field(c: &mut Canvas, t: &mut Text, sf: f32, f: &mut Field, (x, y, w): (f32, f32, f32)) {
+    let d = |v: f32| v * sf;
+    let (px, lh) = (d(BODY.0), d(BODY.1));
+    let h = d(32.0);
+    f.rect = (x, y, x + w, y + h);
+    c.fill_rrect(x, y, w, h, d(4.0), ACCENT, 1.0);
+    c.fill_rrect(x + sf, y + sf, w - 2.0 * sf, h - 2.0 * sf, d(3.0), 0x10141D, 1.0);
+    // what an input method is composing sits at the caret until it is done
+    let mut chars = f.chars.clone();
+    let pre: Vec<char> = f.pre.chars().collect();
+    let caret = f.caret + pre.len();
+    chars.splice(f.caret..f.caret, pre.iter().copied());
+    let (sa, sb) = if pre.is_empty() { f.sel() } else { (0, 0) };
+    let x0 = x + d(8.0);
+    let room = w - d(16.0);
+    let edges = |t: &mut Text, c: &[char]| {
+        let prev = t.face(Face::Regular);
+        let e = t.edges(&c.iter().collect::<String>(), px);
+        t.face(prev);
+        e
+    };
+    let mut ws: Vec<f32> = edges(t, &chars).windows(2).map(|e| (e[1] - e[0]).abs()).collect();
+    // where the direction turns, the jump from one side to the other is no width
+    let (sum, real) = (ws.iter().sum::<f32>(), width(t, Face::Regular, &chars.iter().collect::<String>(), px));
+    if sum > real + 0.5 {
+        ws.iter_mut().for_each(|w| *w *= real / sum);
+    }
+    // scroll by whole characters: back to the caret, on until it fits, and no further
+    // than the end of the text needs
+    let span = |a: usize, b: usize| ws[a..b].iter().sum::<f32>();
+    f.first = f.first.min(caret);
+    while span(f.first, caret) > room {
+        f.first += 1;
+    }
+    while f.first > 0 && span(f.first - 1, chars.len()) <= room {
+        f.first -= 1;
+    }
+    // cut only between whole letters
+    let cuts = crate::rename::letters(&chars);
+    f.first = cuts.iter().copied().rfind(|c| *c <= f.first).unwrap_or(0);
+    let mut last = f.first;
+    let mut wide = 0.0;
+    while last < chars.len() && wide + ws[last] <= room + 0.5 {
+        wide += ws[last];
+        last += 1;
+    }
+    last = cuts.iter().copied().rfind(|c| *c <= last).unwrap_or(last).max(f.first);
+    let edges: Vec<f32> = edges(t, &chars[f.first..last]).into_iter().map(|e| x0 + e).collect();
+    let at = |i: usize| edges[i.clamp(f.first, last) - f.first];
+    let mid = y + h / 2.0;
+    // right-to-left text runs from its right side
+    let (mut l, mut r) = (at(sa).min(at(sb)), at(sa).max(at(sb)));
+    // mixed directions ("مرحبا 12"): the ends are not the outer places. All of it selected
+    // showed only the number marked
+    if sa <= f.first && sb >= last {
+        (l, r) = (x0, x0 + width(t, Face::Regular, &chars[f.first..last].iter().collect::<String>(), px));
+    } else if sa < sb {
+        // only the places between whole letters: one inside a joined Bengali letter has no
+        // place of its own (0), and selecting "বাংলা" in "আমি বাংলা" marked the whole name
+        for i in cuts.iter().copied().filter(|i| (sa..=sb).contains(i) && (f.first..=last).contains(i)) {
+            (l, r) = (l.min(at(i)), r.max(at(i)));
+        }
+    }
+    if sa < sb && r > l {
+        c.fill_rrect(l, mid - d(10.0), r - l, d(20.0), d(2.0), ACCENT_FILL, 1.0);
+    }
+    let s: String = chars[f.first..last].iter().collect();
+    line(c, t, Face::Regular, x0, y + d(6.0), &s, (px, lh), SLATE100);
+    if !pre.is_empty() {
+        let (a, b) = (at(f.caret).min(at(caret)), at(f.caret).max(at(caret)));
+        c.rect_alpha(a as i32, (mid + d(9.0)) as i32, (b - a) as i32, sf.max(1.0) as i32, SLATE400, 255);
+    }
+    if f.caret_on() {
+        c.rect_alpha(at(caret).round() as i32, (mid - d(8.0)) as i32, sf.max(1.0) as i32, d(16.0) as i32, SLATE100, 255);
+    }
+    // composing replaces the selected text, so it starts where that starts
+    let from = if sa < sb { sa } else { f.caret };
+    f.caret_x = edges[from.clamp(f.first, last) - f.first];
+    f.edges = edges;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn modal_card_solid(c: &mut Canvas, t: &mut Text, sf: f32, title: &str, body: &[String], field: Option<&mut Field>, buttons: &[&str], hover: Option<usize>) -> Vec<(f32, f32, f32, f32)> {
     let d = |v: f32| v * sf;
     let (bpx, blh) = (d(BODY.0), d(BODY.1));
     // backdrop: black at 70%, so the image still shows through
     c.rect_alpha(0, 0, c.w as i32, c.h as i32, 0x000000, 178);
     let w = d(480.0).min(c.w as f32 - d(32.0)).round();
     let inner = w - d(48.0);
-    let h = (d(24.0) + d(TITLE.1) + d(8.0) + body.len() as f32 * blh + d(24.0) + d(32.0) + d(24.0)).round();
+    // a field stands 16 px under the title, body lines 8
+    let inside = if field.is_some() { d(16.0 + 32.0) } else { d(8.0) + body.len() as f32 * blh };
+    let h = (d(24.0) + d(TITLE.1) + inside + d(24.0) + d(32.0) + d(24.0)).round();
     let (x, y) = (((c.w as f32 - w) / 2.0).round(), ((c.h as f32 - h) / 2.0).round());
     card(c, x, y, w, h, sf, PANEL, LINE);
     let x0 = x + d(24.0);
     let mut top = y + d(24.0);
     line(c, t, Face::Title, x0, top, title, (d(TITLE.0), d(TITLE.1)), SLATE100);
     top += d(TITLE.1 + 8.0);
+    // a name is needed: with none typed the primary button is off
+    let mut off = false;
+    if let Some(f) = field {
+        off = f.name().is_empty() && f.pre.is_empty();
+        text_field(c, t, sf, f, (x0, (top + d(8.0)).round(), inner));
+    }
     for l in body {
         let s = fit_middle(t, Face::Regular, l, bpx, inner);
         line(c, t, Face::Regular, x0, top, &s, (bpx, blh), SLATE300);
@@ -536,13 +636,15 @@ fn modal_card_solid(c: &mut Canvas, t: &mut Text, sf: f32, title: &str, body: &[
         let bw = (cw + d(24.0)).ceil().max(d(96.0));
         let bx = right - bw;
         let hv = hover == Some(i);
-        if i == 0 {
+        if i == 0 && off {
+            c.fill_rrect(bx, by, bw, d(32.0), d(4.0), LINE, 1.0);
+        } else if i == 0 {
             c.fill_rrect(bx, by, bw, d(32.0), d(4.0), if hv { ACCENT_HOVER } else { ACCENT_FILL }, 1.0);
         } else {
             c.fill_rrect(bx, by, bw, d(32.0), d(4.0), LINE, 1.0);
             c.fill_rrect(bx + sf, by + sf, bw - 2.0 * sf, d(32.0) - 2.0 * sf, d(3.0), if hv { PANEL2 } else { 0x10141D }, 1.0);
         }
-        let col = if i == 0 { 0xFFFFFF } else { SLATE200 };
+        let col = if i == 0 && off { SLATE400 } else if i == 0 { 0xFFFFFF } else { SLATE200 };
         let mut lx = (bx + (bw - cw) / 2.0).round();
         if let Some(ic) = icon {
             crate::icons::draw(c, ic, lx + d(8.0), by + d(16.0), d(16.0), col);
@@ -597,6 +699,28 @@ pub fn help_card(c: &mut Canvas, t: &mut Text, sf: f32, title: &str, rows: &[(St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A selection marks only what it holds: the second word of a Bengali name, all of an
+    /// Arabic one. Why: places inside a joined letter read 0, and "বাংলা" marked the whole name.
+    #[test]
+    fn selection_marks_its_letters_only() {
+        let (w, h) = (1000usize, 440usize);
+        let marked = |s: &str, a: usize, b: usize| {
+            let mut buf = vec![0x191D21u32; w * h];
+            let mut t = Text::load().unwrap();
+            let mut f = Field::new(s, 250);
+            (f.anchor, f.caret) = (a, b);
+            let mut c = Canvas { buf: &mut buf, w, h };
+            modal_card(&mut c, &mut t, 2.0, "Rename", &[], Some(&mut f), &["Rename", "Cancel"], None, 1.0);
+            let (y, x0) = ((f.rect.1 + f.rect.3) as usize / 2, f.rect.0 as usize);
+            let cols: Vec<usize> = (x0..f.rect.2 as usize).filter(|x| buf[y * w + x] == ACCENT_FILL).collect();
+            (cols.first().copied().unwrap_or(0).saturating_sub(x0), cols.len(), t.width(s, 28.0))
+        };
+        let (from, n, whole) = marked("আমি বাংলা", 4, 9);
+        assert!(from > 40 && (n as f32) < whole * 0.7, "second word: from {from}, {n} of {whole}");
+        let (from, n, whole) = marked("مرحبا بالعالم 12", 0, 16);
+        assert!(from < 20 && (n as f32) > whole * 0.6, "all of it: from {from}, {n} of {whole}");
+    }
 
     /// A card redrawn over the same plain interface reuses its blur and paints the same pixels.
     #[test]

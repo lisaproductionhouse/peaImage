@@ -1,4 +1,4 @@
-//! The master: one invisible owner of every ArkImage window in this process.
+﻿//! The master: one invisible owner of every ArkImage window in this process.
 //! It holds the shared state (decoded-image cache, decode and thumbnail threads, font),
 //! routes window events to their window, keeps one config for all windows, evicts the
 //! shared cache by the smallest distance any window has to an image, and opens a new
@@ -22,6 +22,19 @@ use crate::{
     config::Config,
 };
 
+/// Open Selected: a batch is complete once no file has come for this long (Explorer starts
+/// one process per file).
+const SEL_QUIET: Duration = Duration::from_millis(600);
+/// Open Selected: more files than this ask first (the user's limit).
+pub const SEL_WARN: usize = 125;
+/// Open Selected: windows opened per loop turn, so the main thread keeps answering.
+const SEL_PER_TURN: usize = 2;
+
+/// The over-limit question.
+pub fn sel_warning(n: usize) -> String {
+    format!("You are about to open {n} files at once, each in its own window.\n\nOpening {n} files simultaneously can destabilise your system.")
+}
+
 pub struct Master {
     sh: Shared,
     cfg: Config,
@@ -40,6 +53,14 @@ pub struct Master {
     /// Test hook: ARKIMAGE_TEST_SPEED_MENU opens the speed menu of the first window after 3 s.
     speed_menu_at: Option<Instant>,
     hang_at: Option<Instant>,
+    /// Open Selected with ArkImage: files arriving one per process, opened together once
+    /// none has come for SEL_QUIET; past SEL_WARN files the user confirms first.
+    sel: Vec<PathBuf>,
+    sel_due: Option<Instant>,
+    /// Confirmed Open Selected files still to open.
+    sel_queue: std::collections::VecDeque<PathBuf>,
+    /// This master was started by Open Selected: its own file counts in the first batch.
+    sel_self: usize,
 }
 
 impl Master {
@@ -78,8 +99,17 @@ impl Master {
             crash_at,
             speed_menu_at: std::env::var_os("ARKIMAGE_TEST_SPEED_MENU").or(std::env::var_os("ARKIMAGE_TEST_CHOICE")).or(std::env::var_os("ARKIMAGE_TEST_CLICK")).or(std::env::var_os("ARKIMAGE_TEST_PICKER")).or(std::env::var("ARKIMAGE_TEST_FULLSCREEN").ok().filter(|v| v == "3").map(Into::into)).map(|_| Instant::now() + Duration::from_secs(3)),
             hang_at,
+            sel: Vec::new(),
+            sel_due: None,
+            sel_queue: Default::default(),
+            sel_self: 0,
         };
-        if m.restore.is_empty() {
+        if let (true, true, Some(p)) = (m.restore.is_empty(), crate::ipc::SELECTED.load(std::sync::atomic::Ordering::Relaxed), arg.clone()) {
+            // Open Selected: this file joins the batch like the rest; no window opens before
+            // the count is known. Why: the user saw one image open before the 126-file warning.
+            m.sel.push(p);
+            m.sel_due = Some(Instant::now() + SEL_QUIET);
+        } else if m.restore.is_empty() {
             // the first window starts decoding before the event loop runs (see App::new)
             m.add_window(arg);
         } else {
@@ -117,15 +147,54 @@ impl Master {
     /// Open a window for a file handed over by another launch.
     fn open(&mut self, el: &ActiveEventLoop, arg: Option<PathBuf>) {
         // Follow the newest window: maximized on its monitor if it is, else cascade from it.
-        let newest = self.windows.iter().rev().find_map(|w| w.win_state().map(|s| (s, w.outer_position())));
-        let place = match newest {
-            Some((s, _)) if s.max => Place::Exact(backup::WinState { fs: false, label: String::new(), ..s }),
-            Some((_, Some((x, y)))) => Place::Cascade(x, y),
-            _ => Place::Saved,
-        };
+        let place = self.next_place();
         let i = self.add_window(arg);
         self.windows[i].resumed(el, place);
         self.windows[i].focus();
+    }
+
+    fn next_place(&self) -> Place {
+        let newest = self.windows.iter().rev().find_map(|w| w.win_state().map(|s| (s, w.outer_position())));
+        match newest {
+            Some((s, _)) if s.max => Place::Exact(backup::WinState { fs: false, label: String::new(), ..s }),
+            Some((_, Some((x, y)))) => Place::Cascade(x, y),
+            _ => Place::Saved,
+        }
+    }
+
+    /// Select Image: open the images asked for behind the window that asked, which keeps
+    /// the focus. Once its grid closes, switch to the last of them still open.
+    fn picker_windows(&mut self, el: &ActiveEventLoop) {
+        while let Some(i) = self.windows.iter().position(|w| !w.open_behind.is_empty()) {
+            let front = self.windows[i].win();
+            for e in std::mem::take(&mut self.windows[i].open_behind) {
+                #[cfg(windows)]
+                crate::stackdump::beat();
+                let place = self.next_place();
+                let file = if let crate::source::Entry::File(p) = &e { Some(p.clone()) } else { None };
+                let inside = file.is_none();
+                let k = self.add_window(file);
+                self.windows[k].behind = front.clone();
+                self.windows[k].resumed(el, place);
+                // an image inside a compressed file opens by its label, as after a crash
+                if inside {
+                    self.windows[k].open_label(&e.label());
+                }
+                let id = self.windows[k].id;
+                self.windows[i].opened_behind.push(id);
+                crate::trace(&format!("opened behind: window {id}, {}", e.name()));
+            }
+        }
+        for i in 0..self.windows.len() {
+            if !std::mem::take(&mut self.windows[i].picker_left) {
+                continue;
+            }
+            let ids = std::mem::take(&mut self.windows[i].opened_behind);
+            if let Some(w) = ids.iter().rev().find_map(|id| self.windows.iter().position(|w| w.id == *id && !w.closed)) {
+                crate::trace(&format!("select image closed: switch to window {}", self.windows[w].id));
+                self.windows[w].switch_to();
+            }
+        }
     }
 
     /// One config for all windows: a change made in any window reaches the others.
@@ -249,7 +318,8 @@ impl Master {
             self.evict();
             self.update_glass();
         }
-        if self.windows.is_empty() && self.started {
+        // an Open Selected batch still gathering keeps a master with no window alive
+        if self.windows.is_empty() && self.started && self.sel_due.is_none() && self.sel_queue.is_empty() {
             el.exit();
         }
     }
@@ -396,6 +466,14 @@ impl ApplicationHandler<UserEvent> for Master {
             }
             UserEvent::Polled => {
                 crate::trace("polled");
+                // the same names, maybe on other files: drop each decoded image whose file
+                // has another size or time now
+                for dir in crate::source::same_names() {
+                    self.sh.cache.borrow_mut().retain(|e, d| match e {
+                        crate::source::Entry::File(p) if p.parent() == Some(dir.as_path()) => std::fs::metadata(p).is_ok_and(|m| m.len() == d.file_size && (d.modified.is_none() || m.modified().ok() == d.modified)),
+                        _ => true,
+                    });
+                }
                 self.adopt_lists();
                 crate::source::release_polled();
             }
@@ -417,6 +495,10 @@ impl ApplicationHandler<UserEvent> for Master {
                 if std::env::var_os("ARKIMAGE_TEST_MAKE_DEFAULT").is_none() {
                     crate::dialog::tell(None, "Default App", &msg, crate::dialog::Kind::Info);
                 }
+            }
+            UserEvent::Selected(p) => {
+                self.sel.push(p);
+                self.sel_due = Some(Instant::now() + SEL_QUIET);
             }
             UserEvent::Open(arg) => {
                 // Finder launches the app first and sends the file after: fill the blank
@@ -455,13 +537,73 @@ impl ApplicationHandler<UserEvent> for Master {
         // a pan in one window fades the Settings of whichever window has it open
         let panning = self.windows.iter().any(|w| w.panning());
         self.windows.iter_mut().for_each(|w| w.sync_settings_fade(panning));
+        self.picker_windows(el);
         self.sync_config();
         self.adopt_lists();
         self.reveal_all();
         self.reap(el);
     }
 
+    /// Opens an Open Selected batch once no file has come for SEL_QUIET. Past SEL_WARN
+    /// files the user confirms first (their request: so many windows can destabilise
+    /// the system, and the choice is theirs).
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        open_selected(self, el);
+        let more = self.open_queued(el);
+        self.about_to_wait_inner(el);
+        if more {
+            el.set_control_flow(ControlFlow::Poll);
+        }
+    }
+
+    // must stay in this trait impl: winit calls it on exit, and it tells the backup "bye".
+    // Moved into `impl Master` (cf83184), it never ran: every close looked like a crash.
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        self.exiting_inner();
+    }
+}
+
+fn open_selected(m: &mut Master, el: &ActiveEventLoop) {
+    m.open_selected(el);
+}
+
+impl Master {
+    fn open_selected(&mut self, el: &ActiveEventLoop) {
+        if !self.started || self.sel_due.is_none_or(|t| Instant::now() < t) {
+            return;
+        }
+        self.sel_due = None;
+        let files = std::mem::take(&mut self.sel);
+        let n = files.len() + std::mem::take(&mut self.sel_self);
+        crate::trace(&format!("open selected: {n} files"));
+        if n > SEL_WARN {
+            let go = match std::env::var("ARKIMAGE_TEST_SEL_ANSWER").ok().as_deref() {
+                Some("yes") => true,
+                Some("no") => false,
+                _ => crate::dialog::ask_labeled(None, "Open Selected with ArkImage", &sel_warning(n), crate::dialog::Kind::Warn, "Continue", "Stop"),
+            };
+            crate::trace(&format!("open selected: {n} files, warned, continue: {go}"));
+            if !go {
+                return;
+            }
+        }
+        self.sel_queue.extend(files);
+    }
+
+    /// Opens queued Open Selected files a few per loop turn. Why: 126 opened in one turn
+    /// blocked the main thread; the backup took it for a hang, killed it and reopened the
+    /// last session, so all but one window vanished.
+    fn open_queued(&mut self, el: &ActiveEventLoop) -> bool {
+        for _ in 0..SEL_PER_TURN {
+            let Some(p) = self.sel_queue.pop_front() else { break };
+            #[cfg(windows)]
+            crate::stackdump::beat();
+            self.open(el, Some(p));
+        }
+        !self.sel_queue.is_empty()
+    }
+
+    fn about_to_wait_inner(&mut self, el: &ActiveEventLoop) {
         #[cfg(windows)]
         crate::stackdump::beat();
         crate::install::OPEN_WINDOWS.store(self.windows.len().max(1), std::sync::atomic::Ordering::Relaxed);
@@ -545,6 +687,9 @@ impl ApplicationHandler<UserEvent> for Master {
             self.windows[i].drain_menu_events(el);
         }
         let mut dl: Option<Instant> = self.windows.iter_mut().filter_map(|w| w.about_to_wait()).min();
+        if let Some(t) = self.sel_due {
+            dl = Some(dl.map_or(t, |d| d.min(t)));
+        }
         self.sync_config();
         self.reveal_all();
         self.close_duplicates(el);
@@ -586,7 +731,7 @@ impl ApplicationHandler<UserEvent> for Master {
         });
     }
 
-    fn exiting(&mut self, _el: &ActiveEventLoop) {
+    fn exiting_inner(&mut self) {
         for w in &mut self.windows {
             w.exiting();
         }

@@ -26,7 +26,7 @@ pub fn reset_anim_band() {
 pub fn last_anim_band() -> Option<(usize, usize)> {
     ANIM_BAND.with(|b| b.get())
 }
-pub use bar::{fmt_speed, page_label};
+pub use bar::{fmt_speed, lens as bar_lens, page_label};
 /// Bottom-bar icon size, design px (menus align to the icon's edges).
 
 /// Title bar height: Windows draws its own 24 px bar; macOS uses the system's 28 pt bar
@@ -198,7 +198,7 @@ fn draw_top(c: &mut Canvas, mut t: Option<&mut Text>, s: &State, hits: &mut Vec<
             let max_w = w - 2.0 * 80.0 * sf;
             let mut title = s.title.to_string();
             while t.width(&title, px) > max_w && title.chars().count() > 4 {
-                title.pop();
+                crate::text::pop_letter(&mut title);
             }
             let tw = t.width(&title, px);
             text_mid(c, t, ((w - tw) / 2.0).round(), th / 2.0, &title, px, 0xDCDCDC);
@@ -241,7 +241,7 @@ fn draw_top(c: &mut Canvas, mut t: Option<&mut Text>, s: &State, hits: &mut Vec<
         let max_w = cx0 - bw * 3.0 - 48.0 * sf;
         let mut title = s.title.to_string();
         while t.width(&title, px) > max_w && title.chars().count() > 4 {
-            title.pop();
+            crate::text::pop_letter(&mut title);
         }
         text_mid(c, t, 32.0 * sf, th / 2.0, &title, px, 0xFFFFFF);
     }

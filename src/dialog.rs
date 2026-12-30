@@ -11,7 +11,19 @@ pub enum Kind {
 }
 #[cfg(windows)]
 fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bool) -> bool {
+    show_with(parent, title, text, kind, yes_no, None)
+}
+
+/// `labels`: the two buttons' words (answers true, false) in place of Yes and No.
+#[cfg(windows)]
+fn show_with(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bool, labels: Option<(&str, &str)>) -> bool {
     use std::ffi::c_void;
+    // TASKDIALOG_BUTTON, packed as above
+    #[repr(C, packed(1))]
+    struct Button {
+        id: i32,
+        text: *const u16,
+    }
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     // TASKDIALOGCONFIG, packed to 1 byte as in commctrl.h
     #[repr(C, packed(1))]
@@ -60,6 +72,25 @@ fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bo
         .unwrap_or(0);
     let (t, c) = (w(text), w(title));
     crate::trace(&format!("message box '{title}', owner {owner:#x}"));
+    // Shown, the dialog goes on top of every window and takes the focus. Why: once a Delete
+    // question stayed behind the other windows; it blocks them all while it waits, so
+    // every window looked frozen until it came up much later.
+    extern "system" fn on_event(h: isize, msg: u32, _w: usize, _l: isize, _data: isize) -> i32 {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, f: u32) -> i32;
+            fn SetForegroundWindow(h: isize) -> i32;
+        }
+        // TDN_CREATED; HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE
+        if msg == 0 {
+            unsafe {
+                SetWindowPos(h, -1, 0, 0, 0, 0, 0x3);
+                SetForegroundWindow(h);
+            }
+            crate::trace("message box shown, on top");
+        }
+        0
+    }
     // A task dialog plays a sound only for its own icon ids (TD_WARNING_ICON and so on).
     // The same system icon passed as a handle (IDI_INFORMATION 32516, IDI_WARNING 32515,
     // IDI_ERROR 32513) shows the same picture and plays nothing.
@@ -69,6 +100,9 @@ fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bo
         Kind::Error => 32513,
     };
     let icon = unsafe { LoadIconW(0, idi as *const u16) };
+    // custom buttons answer IDYES (6) and IDNO (7), as the stock ones
+    let words = labels.map(|(a, b)| (w(a), w(b)));
+    let custom: Vec<Button> = words.as_ref().map(|(a, b)| vec![Button { id: 6, text: a.as_ptr() }, Button { id: 7, text: b.as_ptr() }]).unwrap_or_default();
     let cfg = Config {
         size: std::mem::size_of::<Config>() as u32,
         owner,
@@ -76,14 +110,15 @@ fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bo
         // TDF_USE_HICON_MAIN 0x2, TDF_POSITION_RELATIVE_TO_WINDOW 0x1000
         flags: 0x2 | if owner != 0 { 0x1000 } else { 0 },
         // TDCBF_OK 0x1, TDCBF_YES 0x2, TDCBF_NO 0x4
-        buttons: if yes_no { 0x2 | 0x4 } else { 0x1 },
+        buttons: if !custom.is_empty() { 0 } else if yes_no { 0x2 | 0x4 } else { 0x1 },
         title: c.as_ptr(),
         main_icon: icon,
         instruction: std::ptr::null(),
         content: t.as_ptr(),
-        n_buttons: 0,
-        p_buttons: std::ptr::null(),
-        default_button: 0,
+        n_buttons: custom.len() as u32,
+        p_buttons: if custom.is_empty() { std::ptr::null() } else { custom.as_ptr() as *const c_void },
+        // a custom pair defaults to its second button (Stop): Enter never opens them all
+        default_button: if custom.is_empty() { 0 } else { 7 },
         n_radios: 0,
         p_radios: std::ptr::null(),
         default_radio: 0,
@@ -93,7 +128,7 @@ fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bo
         collapse_label: std::ptr::null(),
         footer_icon: 0,
         footer: std::ptr::null(),
-        callback: std::ptr::null(),
+        callback: on_event as *const c_void,
         callback_data: 0,
         width: 0,
     };
@@ -107,12 +142,23 @@ fn show(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bo
             Kind::Warn => 0x30,
             Kind::Error => 0x10,
         };
-        let ty = icon | if yes_no { 0x4 } else { 0 } | 0x10000;
+        // MB_SETFOREGROUND 0x10000, MB_TOPMOST 0x40000
+        let ty = icon | if yes_no { 0x4 } else { 0 } | 0x10000 | 0x40000;
         r = unsafe { MessageBoxW(owner, t.as_ptr(), c.as_ptr(), ty) };
     }
     crate::trace(&format!("message box '{title}' returned {r}"));
     // IDYES = 6
     r == 6
+}
+
+#[cfg(not(windows))]
+fn show_with(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes_no: bool, _labels: Option<(&str, &str)>) -> bool {
+    show(parent, title, text, kind, yes_no)
+}
+
+/// A question whose two buttons read `yes` and `no`; true for `yes`.
+pub fn ask_labeled(parent: Option<&Window>, title: &str, text: &str, kind: Kind, yes: &str, no: &str) -> bool {
+    show_with(parent, title, text, kind, true, Some((yes, no)))
 }
 
 #[cfg(not(windows))]

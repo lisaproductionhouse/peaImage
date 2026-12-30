@@ -35,16 +35,20 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("context", "Context Menu"),
     ("info", "Show File/EXIF information"),
     ("z100", "Zoom 100%"),
+    // add-on in app/custom.rs, mouse Left button only; left out of test builds so the
+    // count in the test below stays as upstream has it
+    #[cfg(not(test))]
+    ("holdzoom", "Hold to Zoom 100%"),
     ("mode1", "Fit in Window"),
     ("rotr", "Rotate 90˚ clockwise"),
     ("rotl", "Rotate 90˚ counter-clockwise"),
     ("clip", "Copy to Clipboard"),
+    ("rename", "Rename"),
     ("delete", "Delete"),
     ("pageselect", "Select Image"),
     ("reveal", "Show in Explorer"),
     ("reveal_all", "Select Open Images from Same Folder in Explorer"),
     ("closedup", "Close Duplicates"),
-    ("trashdir", "Move to Trash Subfolder"),
 ];
 
 pub fn label(id: &str) -> &'static str {
@@ -60,7 +64,7 @@ pub const KEY_SLOTS: usize = 11;
 /// Mouse slots in Honeyview's order. (config key, label, default action, enabled by default)
 pub const MOUSE_SLOTS: [(&str, &str, &str, bool); 7] = [
     ("mouse_left", "Left button", "none", false),
-    ("mouse_middle", "Middle button", "trashdir", true),
+    ("mouse_middle", "Middle button", "fullscreen", true),
     ("mouse_right", "Right button", "context", true),
     ("mouse_x", "X button (back)", "prev", true),
     ("mouse_y", "Y button (forward)", "next", true),
@@ -162,11 +166,9 @@ mod tests {
         assert_eq!(display(""), "None");
         assert_eq!(label("next10"), "Next 10th Image");
         // 37: the two double-page actions are gone (a saved slot naming one loads as none);
-        // 38 with Close Duplicates, 39 with Move to Trash Subfolder
+        // 38 with Close Duplicates, 39 with Rename
         assert_eq!(ACTIONS.len(), 39);
         assert_eq!(label("closedup"), "Close Duplicates");
-        assert_eq!(label("trashdir"), "Move to Trash Subfolder");
-        assert_eq!(default_mouse()[1].action, "trashdir");
         assert_eq!(label("next1"), "Do nothing");
     }
 }

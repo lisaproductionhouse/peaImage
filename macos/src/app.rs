@@ -99,6 +99,12 @@ fn cloak(w: &Window, on: bool) {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn cloak(_w: &Window, _on: bool) {}
 
+/// Shows the window right behind `front`, without activating either.
+#[cfg(target_os = "macos")]
+fn put_behind(w: &Window, front: &Window) {
+    crate::mac::order_behind(w, front);
+}
+
 /// Dark native title bar (Windows 10 2004+: DWMWA_USE_IMMERSIVE_DARK_MODE = 20).
 #[cfg(windows)]
 fn dark_title_bar(w: &Window) {
@@ -339,6 +345,10 @@ pub enum UserEvent {
     Update(crate::update::Outcome, bool),
     /// The folder poll replaced the list of at least one open folder.
     Polled,
+    /// macOS: the system typed text into an open Rename field (mac::typed).
+    Typed,
+    /// macOS: a three-finger tap on the trackpad, over the window with this view.
+    Tapped(usize),
     /// A delete on another thread failed; the message to show.
     DeleteFailed(String),
 }
@@ -362,6 +372,25 @@ const SWIPE_SIGN: f64 = 1.0;
 
 /// Chrome fade in/out duration.
 const FADE_SECS: f32 = 0.25;
+/// A zoom box counts once the button was held this long. A click while the pointer still
+/// moved, on the way from one window to another, drew a box of a few px: 180% to 2000%.
+const ZOOM_HOLD: Duration = Duration::from_millis(200);
+
+/// The left button is up, by the event being handled.
+fn left_is_up() -> bool {
+    #[cfg(windows)]
+    {
+        // MK_LBUTTON
+        winit::platform::windows::MOUSE_KEYS.load(Ordering::Relaxed) & 1 == 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::plain_move()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    false
+}
+
 /// How often a window checks that its file was not deleted outside the app.
 const GONE_EVERY: Duration = Duration::from_millis(2500);
 
@@ -417,9 +446,9 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+I  Ctrl+G", "Negative / gamma"),
     ("Tab  Shift+Tab", "Info / file name"),
     ("Ctrl+Shift+C", "Copy info"),
-    ("F2  Ctrl+O  F  F4", "Open file / open folder / close"),
+    ("Ctrl+O  F  F4", "Open file / open folder / close"),
     ("Ctrl+Enter", "Show in folder"),
-    ("Del", "Delete"),
+    ("F2  R  Del", "Rename / delete"),
     ("\\  Shift+\\  Ctrl+\\", "Copy to photo folder 1 / 2, move to 1"),
     ("Ctrl+C  Ctrl+E", "Copy image / open in editor"),
     ("Alt+Enter  F11  Middle click", "Full screen"),
@@ -494,6 +523,8 @@ struct View {
     pan_x: f64,
     pan_y: f64,
     pan_reset: bool,
+    /// Another image was asked for: the view starts anew when it takes the screen.
+    fresh: bool,
 }
 
 type ScaledKey = (u64, u32, u32, u64);
@@ -615,6 +646,21 @@ pub struct App {
     /// GPU path: this window gave its full texture back (covered, or past the budget) and
     /// shows its screen-sized copy, or the thumbnail; it decodes again when used.
     stripped: bool,
+    /// Opened on another monitor than the window in front: shown without taking the focus.
+    opens_quietly: bool,
+    /// Opened from Select Image: this window shows behind that one.
+    pub behind: Option<Arc<Window>>,
+    /// Select Image: images the master is to open in new windows behind this one.
+    pub open_behind: Vec<Entry>,
+    /// The windows opened so since Select Image opened, by id, newest last.
+    pub opened_behind: Vec<u64>,
+    /// Select Image closed: the master switches to the newest of them.
+    pub picker_left: bool,
+    /// The left button went down while the cursor was outside the window as far as the app
+    /// knew: `drag` starts at a stale point, and the first move puts it where the cursor is.
+    drag_stale: bool,
+    /// When the left drag began: a zoom box counts from ZOOM_HOLD on.
+    drag_at: Instant,
     /// When the covered check last ran (macOS polls it).
     occ_checked: Instant,
     /// This frame's image placement for the GPU: (ox, oy, z, smooth), slide shift of the
@@ -681,6 +727,20 @@ pub struct App {
     /// A modal card over the image (install question and its outcome), its button
     /// rectangles from the last frame, and the hovered button.
     modal: Option<crate::install::Card>,
+    /// The Rename card's text field, and the file it renames.
+    rename: Option<(crate::rename::Field, PathBuf)>,
+    /// The file on screen, so it is known again under another name.
+    seen: Option<crate::rename::Seen>,
+    /// The file when the Rename card opened: it may be renamed elsewhere before the user is done.
+    rename_seen: Option<crate::rename::Seen>,
+    /// A card that came while the Rename card was open; it shows after it.
+    held_card: Option<crate::install::Card>,
+    /// The key that opened or closed the Rename card: its repeats do nothing until it is let go.
+    card_key: Option<PhysicalKey>,
+    /// Where the input method was last told the caret is (x, y, height).
+    ime_at: (f32, f32, f32),
+    /// The Rename field's caret showed at the last blink.
+    caret_drawn: bool,
     modal_hits: Vec<(f32, f32, f32, f32)>,
     modal_hover: Option<usize>,
     /// When the modal card appeared, for its 250 ms fade-in.
@@ -953,6 +1013,13 @@ impl App {
             gpu_cfg: true,
             occluded: false,
             stripped: false,
+            opens_quietly: false,
+            behind: None,
+            open_behind: Vec::new(),
+            opened_behind: Vec::new(),
+            picker_left: false,
+            drag_stale: false,
+            drag_at: Instant::now(),
             occ_checked: Instant::now(),
             gpu_img: None,
             gpu_hq: None,
@@ -1000,6 +1067,13 @@ impl App {
             right_down: false,
             right_used: false,
             modal: None,
+            rename: None,
+            seen: None,
+            rename_seen: None,
+            held_card: None,
+            card_key: None,
+            ime_at: (0.0, 0.0, 0.0),
+            caret_drawn: true,
             modal_hits: Vec::new(),
             modal_hover: None,
             modal_at: None,
@@ -1262,22 +1336,40 @@ impl App {
         }
         let cur = self.cur_entry();
         let at = cur.as_ref().and_then(|c| pos.get(c)).copied();
-        let old = pl.index;
+        // renamed outside the app, or by another window: stay on it
+        if let (None, Some(c)) = (at, &cur) {
+            if self.follow_rename(c) {
+                return true;
+            }
+            // on disk but not in this list yet (read before a rename, or still growing): stay
+            if matches!(c, Entry::File(p) if p.is_file()) {
+                return true;
+            }
+        }
         let Some(pl) = &mut self.playlist else { return true };
+        let next = source::next_left(&pl.entries, pl.index, &pos);
         pl.entries = l;
         self.pos_map = pos;
+        if let Some(i) = at {
+            pl.index = i;
+        }
+        self.forget_gone(dir);
         match at {
-            Some(i) => {
-                pl.index = i;
+            Some(_) => {
                 self.update_wanted();
+                self.update_title();
+                // a covered window keeps the new list and loads nothing until it is shown.
+                // Why: each delete rebuilt the folder list, and all 70 windows decoded their
+                // image again; meanwhile the next Delete question never appeared, and every
+                // window froze behind it
+                if self.occluded {
+                    return true;
+                }
                 self.preload();
                 self.update_title();
                 self.request_redraw();
             }
-            None => {
-                let i = old.min(pl.entries.len() - 1);
-                self.go_to(i);
-            }
+            None => self.go_to(next),
         }
         true
     }
@@ -1435,6 +1527,7 @@ impl App {
             None
         };
         self.current = Some((e, d));
+        self.fresh_view();
         self.unpainted = Some(Instant::now());
         self.invalidate();
         self.update_title();
@@ -1471,6 +1564,13 @@ impl App {
             }
             // Decode the current image alone first; neighbours would compete for memory bandwidth.
             self.request(e);
+            // the old image stays as it is drawn. Scaling it anew here held the new one back:
+            // decoded in 43 ms, it showed after 170 ms, or 2.4 s with the sharpening pass
+            if self.current.is_some() {
+                self.request_redraw();
+                self.update_title();
+                return;
+            }
         }
         self.invalidate();
         self.update_title();
@@ -1532,6 +1632,17 @@ impl App {
                 }
             }
         }
+        // the view starts anew with the new image, not here: until that is decoded the old one
+        // stays on screen, and it jumped from its zoom to the default view first
+        self.view.fresh = true;
+        self.show_current();
+    }
+
+    /// The first image shown after `go_to`: no rotation, no flips, the default zoom.
+    fn fresh_view(&mut self) {
+        if !std::mem::take(&mut self.view.fresh) {
+            return;
+        }
         self.view.rotation = 0;
         self.view.flip_h = false;
         self.view.flip_v = false;
@@ -1539,7 +1650,6 @@ impl App {
             self.view.user_zoom = None;
         }
         self.view.pan_reset = true;
-        self.show_current();
     }
 
     fn len(&self) -> usize {
@@ -1793,6 +1903,9 @@ impl App {
     /// Covered (nothing of the window on screen): stop drawing, keep only the screen-sized
     /// copy, drop the surface; uncovered: draw again.
     fn set_covered(&mut self, o: bool) {
+        // test hook: ARKIMAGE_TEST_DRAW_HIDDEN draws a covered window too, so a test can run
+        // behind the user's windows or on a locked Mac
+        let o = o && std::env::var_os("ARKIMAGE_TEST_DRAW_HIDDEN").is_none();
         if o == self.occluded {
             return;
         }
@@ -1893,6 +2006,23 @@ impl App {
         self.view.pan_y = iy * nz - ay;
         self.view.pan_reset = false;
         self.msg(format!("{:.0}%", nz * 100.0));
+    }
+
+    /// The image's box on screen, within the window: (x0, y0, x1, y1).
+    fn image_box(&self) -> Option<(f64, f64, f64, f64)> {
+        let l = self.layout?;
+        Some((l.ox.max(0.0), l.oy.max(0.0), (l.ox + l.sw).min(l.ww), (l.oy + l.sh).min(l.wh)))
+    }
+
+    fn on_image(&self, p: (f64, f64)) -> bool {
+        self.image_box().is_some_and(|(x0, y0, x1, y1)| p.0 >= x0 && p.0 <= x1 && p.1 >= y0 && p.1 <= y1)
+    }
+
+    fn clamp_to_image(&self, p: (f64, f64)) -> (f64, f64) {
+        match self.image_box() {
+            Some((x0, y0, x1, y1)) => (p.0.clamp(x0, x1.max(x0)), p.1.clamp(y0, y1.max(y0))),
+            None => p,
+        }
     }
 
     /// Zoom so the window shows the rectangle between two window points, as large as
@@ -2058,15 +2188,28 @@ impl App {
         self.update_title();
     }
 
-    /// The file on screen was deleted outside the app (checked every GONE_EVERY): show the
-    /// first image left in its folder, or close the window when none is left.
+    /// The file on screen was renamed or deleted outside the app (checked every GONE_EVERY):
+    /// show it under its new name, else the next image in its folder, or close the window
+    /// when none is left.
     fn check_gone(&mut self) {
         let Some(e) = self.cur_entry() else { return };
         let p = e.fs_path().to_path_buf();
+        if let Some(s) = crate::rename::Seen::of(&p) {
+            // another file has the name now, and the one on screen lives on under another:
+            // two files traded names between two checks
+            if self.seen.as_ref().is_some_and(|o| o.path == p && !o.same_file(&s)) && self.follow_rename(&e) {
+                return;
+            }
+            self.seen = Some(s);
+            return;
+        }
         if p.exists() {
             return;
         }
         crate::trace(&format!("gone: {}", p.display()));
+        if self.follow_rename(&e) {
+            return;
+        }
         self.cache.borrow_mut().remove(&e);
         let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
         let entries = if dir.is_dir() { source::open_fresh(&dir, self.cfg.sort, self.cfg.sort_desc).map(|pl| pl.entries).unwrap_or_default() } else { Default::default() };
@@ -2081,7 +2224,339 @@ impl App {
             }
             return;
         }
-        self.set_playlist(Playlist { container: dir, entries, rev: false, index: 0 });
+        // the next image of the folder; a lost archive starts at the folder's first
+        let index = match (&self.playlist, &e) {
+            (Some(pl), Entry::File(_)) => source::next_left(&pl.entries, pl.index, &source::pos_map(&entries)),
+            _ => 0,
+        };
+        self.set_playlist(Playlist { container: dir, entries, rev: false, index });
+    }
+
+    /// `old`, the image on screen, is no longer in its folder under that name: find it under
+    /// its new one and stay on it. False: it was not renamed.
+    fn follow_rename(&mut self, old: &Entry) -> bool {
+        let Some(seen) = self.seen.as_ref().filter(|s| s.path == old.fs_path()) else { return false };
+        let pos = self.pos_map.clone();
+        let Some(new) = seen.renamed(|p| pos.contains_key(&Entry::File(p.to_path_buf()))) else { return false };
+        crate::trace(&format!("renamed: {} is now {}", seen.path.display(), new.display()));
+        self.show_renamed(old, &new)
+    }
+
+    /// Drop the thumbnails of files no longer in `dir`'s list: after two files swapped names,
+    /// Select Image showed each with the other's picture.
+    fn forget_gone(&mut self, dir: &Path) {
+        let pos = &self.pos_map;
+        let keep = |e: &Entry| !matches!(e, Entry::File(p) if p.parent() == Some(dir)) || pos.contains_key(e);
+        self.picker.thumbs.retain(|e, _| keep(e));
+        self.picker.failed.retain(|e| keep(e));
+    }
+
+    /// The image on screen, `old`, is now in the file `new`: take the folder's new list and
+    /// keep the picture, its zoom and its place on screen.
+    fn show_renamed(&mut self, old: &Entry, new: &Path) -> bool {
+        let Ok(mut pl) = source::open_fresh(new, self.cfg.sort, self.cfg.sort_desc) else { return false };
+        // an archive: the same image inside it, read in the same direction
+        if let Entry::Zip { archive, name } = old {
+            let Some(i) = pl.entries.iter().position(|e| matches!(e, Entry::Zip { name: n, .. } if n == name)) else { return false };
+            pl.index = i;
+            if self.rtl_for.as_deref() == Some(archive.as_path()) {
+                self.rtl_for = Some(pl.container.clone());
+                pl.rev = true;
+                pl.index = pl.flip(i);
+            }
+        }
+        let Some(e) = pl.get(pl.index).cloned() else { return false };
+        // saved under the old name just before: the picture on screen is the old one
+        let now = crate::rename::Seen::of(new);
+        let same = match (&self.seen, &now) {
+            (Some(a), Some(b)) => a.unchanged(b),
+            _ => true,
+        };
+        {
+            let mut cache = self.cache.borrow_mut();
+            let d = cache.remove(old);
+            // whatever an earlier file of this name left behind
+            cache.remove(&e);
+            if let Some(d) = d.filter(|_| same) {
+                cache.insert(e.clone(), d);
+            }
+            let mut failed = self.failed.borrow_mut();
+            failed.remove(old);
+            failed.remove(&e);
+        }
+        for k in [old, &e] {
+            self.picker.thumbs.remove(k);
+            self.picker.failed.remove(k);
+        }
+        // an open Rename card goes on with the file's new name
+        if let (Some((_, p)), Entry::File(o)) = (&mut self.rename, old) {
+            if p == o {
+                *p = new.to_path_buf();
+            }
+        }
+        let shown = match &mut self.current {
+            Some((c, _)) if c == old && same => {
+                *c = e;
+                true
+            }
+            _ => false,
+        };
+        self.pos_map = source::pos_map(&pl.entries);
+        let dir = pl.container.clone();
+        self.playlist = Some(pl);
+        self.forget_gone(&dir);
+        self.seen = now;
+        if shown {
+            self.update_wanted();
+            // covered: as adopt(), load nothing until shown
+            if !self.occluded {
+                self.preload();
+            }
+            self.update_title();
+            self.request_redraw();
+        } else {
+            self.show_current();
+        }
+        true
+    }
+
+    // ---------- the Rename window ----------
+
+    fn renaming(&self) -> bool {
+        self.rename.is_some() && matches!(self.modal, Some(crate::install::Card::Rename))
+    }
+
+    fn rename_begin(&mut self) {
+        let Some(e) = self.cur_entry() else { return };
+        let Entry::File(p) = e else {
+            self.msg("This image is inside a compressed file and can't be renamed.");
+            return;
+        };
+        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let (stem, ext) = crate::rename::split_ext(&name);
+        // a name holds 255 units, its extension included
+        let field = crate::rename::Field::new(stem, 255usize.saturating_sub(ext.encode_utf16().count()));
+        self.rename_seen = crate::rename::Seen::of(&p);
+        self.rename = Some((field, p));
+        self.ime_at = (0.0, 0.0, 0.0);
+        self.modal = Some(crate::install::Card::Rename);
+        self.modal_hover = None;
+        self.tell_selection();
+        if let Some(w) = &self.window {
+            w.set_ime_allowed(true);
+            #[cfg(target_os = "macos")]
+            crate::mac::take_text(w, true);
+        }
+        self.request_redraw();
+    }
+
+    /// Close the Rename window, renaming the file when `keep`. With no name typed, Rename
+    /// does nothing.
+    fn rename_end_file(&mut self, keep: bool) {
+        if keep {
+            self.ime_finish();
+        }
+        if keep && self.rename.as_ref().is_some_and(|(f, _)| f.name().is_empty()) {
+            return;
+        }
+        let Some((f, mut old)) = self.rename.take() else { return };
+        let seen = self.rename_seen.take();
+        self.modal = self.held_card.take();
+        self.modal_at = None;
+        self.modal_hover = None;
+        if let Some(w) = &self.window {
+            // before set_ime_allowed: that empties winit's copy of the composed text, and macOS
+            // then had nothing to drop, so the list stayed on screen after Cancel
+            #[cfg(target_os = "macos")]
+            {
+                crate::mac::drop_composing(w);
+                crate::mac::take_text(w, false);
+            }
+            w.set_ime_allowed(false);
+            w.set_cursor(CursorIcon::Default);
+        }
+        self.request_redraw();
+        let stem = old.file_name().map(|n| crate::rename::split_ext(&n.to_string_lossy()).0.to_string()).unwrap_or_default();
+        // as it was, the spaces at its ends included: those are dropped only from a new name
+        if !keep || f.text() == stem || f.name() == stem {
+            return;
+        }
+        let cur = Entry::File(old.clone());
+        // renamed elsewhere meanwhile, and another file may have its old name: the number
+        // finds the one this card was opened for
+        if let Some(s) = seen {
+            if !crate::rename::Seen::of(&old).is_some_and(|n| n.same_file(&s)) {
+                let pos = self.pos_map.clone();
+                if let Some(p) = s.renamed(|p| pos.contains_key(&Entry::File(p.to_path_buf()))) {
+                    old = p;
+                }
+            }
+        }
+        match crate::rename::rename(&old, &f.name()) {
+            Ok(new) => {
+                crate::trace(&format!("rename {} to {}", old.display(), new.display()));
+                if new != cur.fs_path() && self.cur_entry().as_ref() == Some(&cur) {
+                    self.show_renamed(&cur, &new);
+                }
+            }
+            Err(err) => self.msg(format!("Rename failed: {err}")),
+        }
+    }
+
+    fn with_field(&mut self, f: impl FnOnce(&mut crate::rename::Field)) {
+        if let Some((field, _)) = &mut self.rename {
+            f(field);
+        }
+        self.tell_selection();
+        self.request_redraw();
+    }
+
+    /// macOS: the text and the selection, for the Korean input method (mac::set_field).
+    fn tell_selection(&self) {
+        #[cfg(target_os = "macos")]
+        if let (Some((f, _)), Some(w)) = (&self.rename, &self.window) {
+            let n = |c: &[char]| c.iter().map(|c| c.len_utf16()).sum::<usize>();
+            let (a, b) = f.sel();
+            crate::mac::set_field(w, f.text().encode_utf16().collect(), n(&f.chars[..a]), n(&f.chars[a..b]));
+        }
+    }
+
+    fn field_clip(&mut self, cut: bool) {
+        let Some(s) = self.rename.as_ref().and_then(|(f, _)| f.selected()) else { return };
+        let ok = arboard::Clipboard::new().and_then(|mut c| c.set_text(s)).is_ok();
+        if cut && ok {
+            self.with_field(|f| {
+                f.remove_sel();
+            });
+        }
+    }
+
+    fn field_paste(&mut self) {
+        if let Ok(s) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            self.with_field(|f| f.insert(&s));
+        }
+    }
+
+    /// The text macOS typed into the field, in its order. True: there was some.
+    pub fn take_typed(&mut self) -> bool {
+        #[allow(unused_mut)]
+        let mut any = false;
+        #[cfg(target_os = "macos")]
+        if let Some(w) = self.window.clone().filter(|_| self.renaming()) {
+            let typed = crate::mac::typed(&w);
+            // the key that opened the card is still down: its repeats are not a name
+            if self.card_key.is_some() {
+                return false;
+            }
+            for (s, over) in typed {
+                any = true;
+                self.with_field(|f| {
+                    if over > 0 && f.sel().0 == f.sel().1 {
+                        f.anchor = f.caret.saturating_sub(over);
+                    }
+                    f.insert(&s);
+                });
+            }
+        }
+        any
+    }
+
+    /// Take what an input method is still composing as typed, and end its composing: a
+    /// click on Rename lost it, and a click in the field put it in the wrong place.
+    fn ime_finish(&mut self) {
+        self.take_typed();
+        let Some((f, _)) = self.rename.as_mut().filter(|(f, _)| !f.pre.is_empty()) else { return };
+        let s = std::mem::take(&mut f.pre);
+        f.insert(&s);
+        if let Some(w) = &self.window {
+            #[cfg(target_os = "macos")]
+            crate::mac::drop_composing(w);
+            w.set_ime_allowed(false);
+            w.set_ime_allowed(true);
+        }
+    }
+
+    fn field_key(&mut self, el: &ActiveEventLoop, event: &winit::event::KeyEvent) {
+        use crate::rename::Move;
+        let typed = self.take_typed();
+        // an input method is composing: the keys are its own
+        if self.rename.as_ref().is_some_and(|(f, _)| !f.pre.is_empty()) {
+            return;
+        }
+        // the emoji panel and touch keyboards send text with no key of its own
+        let PhysicalKey::Code(code) = event.physical_key else {
+            if let Some(s) = event.text.as_ref().filter(|_| cfg!(not(target_os = "macos"))) {
+                self.with_field(|f| f.insert(s));
+            }
+            return;
+        };
+        let (p, alt, sh) = (self.primary(), self.mods.alt_key(), self.mods.shift_key());
+        // words move with Ctrl, on macOS with Option; there Cmd goes to the ends
+        let mac = cfg!(target_os = "macos");
+        let word = if mac { alt } else { p };
+        let left = if mac && p { Move::Home } else if word { Move::WordLeft } else { Move::Left };
+        let right = if mac && p { Move::End } else if word { Move::WordRight } else { Move::Right };
+        // Korean: Backspace took one letter off the syllable (한 to 하); the key is spent
+        if typed && matches!(code, KeyCode::Backspace | KeyCode::Delete) {
+            return;
+        }
+        match code {
+            KeyCode::Enter | KeyCode::NumpadEnter => return self.modal_button(0),
+            KeyCode::Escape => return self.modal_button(1),
+            KeyCode::ArrowLeft => return self.with_field(|f| f.go(left, sh)),
+            KeyCode::ArrowRight => return self.with_field(|f| f.go(right, sh)),
+            KeyCode::Home | KeyCode::ArrowUp => return self.with_field(|f| f.go(Move::Home, sh)),
+            KeyCode::End | KeyCode::ArrowDown => return self.with_field(|f| f.go(Move::End, sh)),
+            KeyCode::Backspace => return self.with_field(|f| f.delete(left)),
+            KeyCode::Delete => return self.with_field(|f| f.delete(right)),
+            KeyCode::ContextMenu => {
+                let r = self.rename.as_ref().map(|(f, _)| f.rect).unwrap_or_default();
+                return self.show_menu(el, "field", r.0, r.3);
+            }
+            _ => {}
+        }
+        // Ctrl+Alt is AltGr: it types
+        if p && (mac || !alt) {
+            // the letter on the key; on a non-Latin layout the key's place
+            let ch = match &event.logical_key {
+                Key::Character(s) if s.is_ascii() => s.chars().next().map(|c| c.to_ascii_lowercase()),
+                _ => match code {
+                    KeyCode::KeyA => Some('a'),
+                    KeyCode::KeyC => Some('c'),
+                    KeyCode::KeyV => Some('v'),
+                    KeyCode::KeyX => Some('x'),
+                    _ => None,
+                },
+            };
+            match ch {
+                Some('a') => self.with_field(|f| f.select_all()),
+                Some('c') => self.field_clip(false),
+                Some('v') => self.field_paste(),
+                Some('x') => self.field_clip(true),
+                _ => {}
+            }
+            return;
+        }
+        // macOS: the text comes from the system (mac::take_text), not from the key: the key
+        // gave a plain letter for Option+E, Ctrl+A and Cmd+Option+V, over the selected name
+        if mac {
+            if self.mods.control_key() && !p {
+                match code {
+                    KeyCode::KeyA => self.with_field(|f| f.go(Move::Home, sh)),
+                    KeyCode::KeyE => self.with_field(|f| f.go(Move::End, sh)),
+                    KeyCode::KeyB => self.with_field(|f| f.go(Move::Left, sh)),
+                    KeyCode::KeyF => self.with_field(|f| f.go(Move::Right, sh)),
+                    KeyCode::KeyH => self.with_field(|f| f.delete(Move::Left)),
+                    KeyCode::KeyD => self.with_field(|f| f.delete(Move::Right)),
+                    KeyCode::KeyK => self.with_field(|f| f.delete(Move::End)),
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if let Some(s) = &event.text {
+            self.with_field(|f| f.insert(s));
+        }
     }
 
     fn remove_current_from_list(&mut self) {
@@ -3081,7 +3556,7 @@ impl App {
                         self.request_redraw();
                     }
                     crate::trace("resize end");
-                } else if !self.scaled_hq {
+                } else if !self.scaled_hq && ready {
                     let img = self.scale_with_preset(&base, sw, sh);
                     self.scaled = Some((key, img));
                     self.scaled_hq = true;
@@ -3206,13 +3681,23 @@ impl App {
             }
         }
         if let Some(m) = &self.modal {
+            let rename = matches!(m, crate::install::Card::Rename);
             let (title, body, buttons) = m.content();
             let at = *self.modal_at.get_or_insert_with(Instant::now);
             let a = (at.elapsed().as_secs_f32() / 0.25).min(1.0);
             if a < 1.0 {
                 self.request_redraw();
             }
-            self.modal_hits = crate::ui::modal_card(c, &mut t, sf, &title, &body, &buttons, self.modal_hover, a);
+            let field = if rename { self.rename.as_mut().map(|r| &mut r.0) } else { None };
+            self.modal_hits = crate::ui::modal_card(c, &mut t, sf, &title, &body, field, &buttons, self.modal_hover, a);
+            // an input method opens its list at the caret, not at the window's corner
+            if let (true, Some((f, _)), Some(w)) = (rename, &self.rename, &self.window) {
+                let at = (f.caret_x, f.rect.1, f.rect.3 - f.rect.1);
+                if at != self.ime_at {
+                    self.ime_at = at;
+                    w.set_ime_cursor_area(winit::dpi::PhysicalPosition::new(at.0 as f64, at.1 as f64), winit::dpi::PhysicalSize::new(1.0, at.2 as f64));
+                }
+            }
         } else {
             self.modal_at = None;
         }
@@ -3422,10 +3907,20 @@ impl App {
             s.card_hover = None;
             s.window.request_redraw();
         } else {
-            self.modal = Some(card);
-            self.modal_hover = None;
-            self.request_redraw();
+            self.show_card(card);
         }
+    }
+
+    /// Show a card, or keep it until the Rename card closes: it replaced that card, the
+    /// typed name was lost, and the input method stayed on.
+    fn show_card(&mut self, card: crate::install::Card) {
+        if self.renaming() {
+            self.held_card = Some(card);
+            return;
+        }
+        self.modal = Some(card);
+        self.modal_hover = None;
+        self.request_redraw();
     }
 
     pub fn settings_open(&self) -> bool {
@@ -3434,13 +3929,15 @@ impl App {
 
     /// Show the install card (first run, or Settings > General).
     pub fn show_install(&mut self, reinstall: bool) {
-        self.modal = Some(crate::install::Card::Install(reinstall));
-        self.modal_hover = None;
-        self.request_redraw();
+        self.show_card(crate::install::Card::Install(reinstall));
     }
 
     /// Run a modal card's button: 0 is the primary (rightmost), 1 the other.
     fn modal_button(&mut self, i: usize) {
+        if self.renaming() {
+            self.rename_end_file(i == 0);
+            return;
+        }
         let Some(m) = self.modal.take() else { return };
         self.modal_hover = None;
         self.modal = m.press(i);
@@ -3520,7 +4017,9 @@ impl App {
             K::Enter | K::NumpadEnter if p => self.reveal(),
             K::Enter | K::NumpadEnter => self.open_picker(),
             K::F11 => self.toggle_fullscreen(),
-            K::F2 => self.open_dialog(),
+            // Explorer's own key for it; Open keeps Cmd+O
+            K::F2 => self.rename_begin(),
+            K::KeyR if !p && !alt => self.rename_begin(),
             K::KeyO if p => self.open_dialog(),
             // Ctrl/Cmd+Shift: Cmd+F (find), Cmd+M (minimize) and Cmd+A (select all) mean
             // other things on macOS, so these three take Shift on both platforms.
@@ -3741,6 +4240,16 @@ impl App {
         })
     }
 
+    /// Forget a left drag and its zoom box, doing nothing with either.
+    fn drop_drag(&mut self) {
+        self.drag = None;
+        self.drag_rect = false;
+        self.drag_stale = false;
+        if self.zoom_rect.take().is_some() {
+            self.request_redraw();
+        }
+    }
+
     fn on_cursor_moved(&mut self) {
         let hover = self.hit_at(self.cursor).map(|h| h.id).filter(|id| !matches!(*id, "title" | "toolbar" | "bar"));
         let ch = self.window.as_ref().map(|w| w.inner_size().height as f32).unwrap_or(0.0);
@@ -3880,6 +4389,19 @@ impl App {
             ]
         };
         match kind {
+            // the Rename field's own menu
+            "field" => {
+                let sel = self.rename.as_ref().is_some_and(|(f, _)| f.selected().is_some());
+                let any = self.rename.as_ref().is_some_and(|(f, _)| !f.chars.is_empty());
+                let clip = arboard::Clipboard::new().and_then(|mut c| c.get_text()).is_ok_and(|s| !s.is_empty());
+                vec![
+                    I("ed_cut".into(), "Cut".into(), "Ctrl+X", sel),
+                    I("ed_copy".into(), "Copy".into(), "Ctrl+C", sel),
+                    I("ed_paste".into(), "Paste".into(), "Ctrl+V", clip),
+                    S,
+                    I("ed_all".into(), "Select All".into(), "Ctrl+A", any),
+                ]
+            }
             // playback speed: 0.25x to 4x in 0.25 steps
             "speed" => (1..=16)
                 .map(|q| {
@@ -3888,10 +4410,9 @@ impl App {
                 })
                 .collect(),
             _ => vec![
-                I("open".into(), "Open".into(), "F2", true),
+                I("open".into(), "Open".into(), "Ctrl+O", true),
                 I("open_folder".into(), "Open Folder".into(), "F", true),
                 I("pageselect".into(), "Select Image".into(), "Enter", has),
-                I("close".into(), "Close".into(), "F4", has),
                 I("reveal".into(), if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Windows Explorer" }.into(), "Ctrl+Enter", has),
                 I("reveal_all".into(), if cfg!(target_os = "macos") { "Show Open Images from Same Folder in Finder" } else { "Select Open Images from Same Folder in Explorer" }.into(), "", has),
                 S,
@@ -3956,6 +4477,7 @@ impl App {
                 C("info".into(), "File/EXIF Information".into(), "Tab", self.show_info),
                 C("name".into(), "File Name".into(), "Shift+Tab", self.show_name),
                 I("copyinfo".into(), "Copy File Information".into(), "Ctrl+Shift+C", has),
+                I("rename".into(), "Rename".into(), "F2", has),
                 I("delete".into(), "Delete".into(), "Del", has),
                 Sub("Copy to".into(), {
                     let mut v = vec![
@@ -3985,6 +4507,8 @@ impl App {
                 I("config".into(), "Settings".into(), "F5", true),
                 I("reload".into(), "Reload Settings File".into(), "Shift+F5", true),
                 I("help".into(), "Hotkeys".into(), "F1", true),
+                // beside the other closing entries: near the top it was hit by accident
+                I("close".into(), "Close".into(), "F4", has),
                 I("closedup".into(), crate::install::close_dups_label(crate::install::DUPLICATES.load(std::sync::atomic::Ordering::Relaxed)), "", crate::install::DUPLICATES.load(std::sync::atomic::Ordering::Relaxed) > 0),
                 I("closeall".into(), crate::install::close_all_label(crate::install::OPEN_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)), "", true),
                 I("exit".into(), "Exit".into(), "X", true),
@@ -4544,7 +5068,7 @@ impl App {
                             if fresh {
                                 p.name.clear();
                             } else {
-                                p.name.pop();
+                                crate::text::pop_letter(&mut p.name);
                             }
                         }
                     }
@@ -5215,6 +5739,11 @@ impl App {
                 self.help_at = Instant::now();
                 self.request_redraw();
             }
+            "rename" => self.rename_begin(),
+            "ed_cut" => self.field_clip(true),
+            "ed_copy" => self.field_clip(false),
+            "ed_paste" => self.field_paste(),
+            "ed_all" => self.with_field(|f| f.select_all()),
             "delete" => self.delete_current(),
             "copy1" => self.to_photo_folder(1, false),
             "move1" => self.to_photo_folder(1, true),
@@ -5255,7 +5784,15 @@ impl App {
             return;
         }
         crate::trace("picker open");
+        let now = self.playlist.as_ref().and_then(|pl| Some((pl.container.clone(), std::fs::metadata(&pl.container).ok()?.modified().ok()?)));
+        if now != self.picker.dir_time {
+            self.picker.thumbs.clear();
+            self.picker.failed.clear();
+            self.picker.dir_time = now;
+        }
         self.picker.open = true;
+        self.opened_behind.clear();
+        self.picker_left = false;
         self.picker.sel = self.index();
         self.picker.hover = None;
         if let Some(g) = self.picker_grid() {
@@ -5267,6 +5804,7 @@ impl App {
 
     fn close_picker(&mut self) {
         self.picker.open = false;
+        self.picker_left = true;
         self.picker_multi_off();
         // drop queued thumbnail work and the cached background
         self.picker.bg.clear();
@@ -5292,6 +5830,29 @@ impl App {
     fn picker_index_at_cursor(&self) -> Option<usize> {
         let g = self.picker_grid()?;
         self.picker.index_at(&g, self.cursor.0 as f32, self.cursor.1 as f32, self.len())
+    }
+
+    /// Open cell `i` in a new window behind this one; the grid stays as it is.
+    fn picker_open_behind(&mut self, i: usize) {
+        if let Some(e) = self.playlist.as_ref().and_then(|pl| pl.get(i).cloned()) {
+            self.open_behind.push(e);
+        }
+    }
+
+    /// A middle click, or a three-finger tap on a trackpad, with the grid open: the image
+    /// under the cursor opens in the background; beside one, nothing.
+    pub fn picker_middle(&mut self) {
+        if !self.picker.open || self.picker.bar_drag.is_some() {
+            return;
+        }
+        if let Some(i) = self.picker_index_at_cursor() {
+            self.picker_open_behind(i);
+        }
+    }
+
+    /// The handle a window opened behind this one needs.
+    pub fn win(&self) -> Option<Arc<Window>> {
+        self.window.clone()
     }
 
     fn picker_multi_off(&mut self) {
@@ -5692,11 +6253,39 @@ impl App {
                 .with_position(winit::dpi::PhysicalPosition::new(x, y))
                 .with_inner_size(winit::dpi::PhysicalSize::new(w, h));
         }
+        // a window that opens on another monitor than the window in front shows without
+        // taking the focus from it (the user's request: work there goes on undisturbed)
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::MonitorHandleExtMacOS;
+            let at = restored.and_then(|(x, y, w, h)| {
+                let (cx, cy) = (x + w as i32 / 2, y + h as i32 / 2);
+                el.available_monitors().find(|m| {
+                    let (p, s) = (m.position(), m.size());
+                    cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
+                })
+            });
+            let front = crate::mac::front_window_display();
+            // test hook: ARKIMAGE_TEST_QUIET opens every window as if on another display
+            self.opens_quietly = std::env::var_os("ARKIMAGE_TEST_QUIET").is_some() || matches!((at.as_ref().map(|m| m.native_id()), front), (Some(a), Some(f)) if a != f);
+            crate::trace(&format!("opens on {:?} (display {:?}); window in front on display {:?}; quietly: {}", restored, at.as_ref().map(|m| m.native_id()), front, self.opens_quietly));
+            if self.opens_quietly {
+                attrs = attrs.with_active(false);
+            }
+        }
+        if self.behind.is_some() {
+            self.opens_quietly = true;
+            attrs = attrs.with_active(false);
+        }
         crate::trace("resumed");
         let win = Arc::new(el.create_window(attrs).expect("create window"));
         self.geom = restored.map(|r| (r.0, r.1, r.2, r.3));
         self.was_max = self.cfg.win_max && restored.is_some();
         if self.was_max {
+            // one that opens behind another stays unseen while it is maximized
+            if self.behind.is_some() {
+                cloak(&win, true);
+            }
             win.set_maximized(true);
         }
         crate::trace("window created");
@@ -5724,6 +6313,17 @@ impl App {
         // presented (render calls reveal_if_ready), at most REVEAL_WAIT later.
         if let Some(w) = self.window.clone() {
             cloak(&w, true);
+            #[cfg(target_os = "macos")]
+            crate::mac::watch_taps(&w);
+            #[cfg(target_os = "macos")]
+            if let Some(f) = self.behind.take() {
+                put_behind(&w, &f);
+            } else if self.opens_quietly {
+                crate::mac::order_front_quietly(&w);
+            } else {
+                w.set_visible(true);
+            }
+            #[cfg(not(target_os = "macos"))]
             w.set_visible(true);
             self.reveal_by = Some(Instant::now() + REVEAL_WAIT);
             self.render();
@@ -5751,9 +6351,21 @@ impl App {
     }
 
     pub fn focus(&self) {
+        if self.opens_quietly {
+            return;
+        }
         if let Some(w) = &self.window {
             w.focus_window();
         }
+    }
+
+    /// Bring this window to the front with the focus, also one that opened quietly.
+    pub fn switch_to(&mut self) {
+        self.opens_quietly = false;
+        if let Some(w) = &self.window {
+            w.set_minimized(false);
+        }
+        self.focus();
     }
 
     pub fn is_focused(&self) -> bool {
@@ -5833,7 +6445,11 @@ impl App {
             }
             #[cfg(not(any(windows, target_os = "macos")))]
             WindowEvent::Occluded(o) => self.set_covered(o),
+            // another window took over mid-drag: the button comes up there
+            WindowEvent::Focused(false) => self.drop_drag(),
             WindowEvent::Focused(true) => {
+                // focused once by the user: later focus requests apply again
+                self.opens_quietly = false;
                 // a focused window is in front: draw it now, not at the next covered check
                 self.set_covered(false);
                 self.unstrip();
@@ -5852,7 +6468,17 @@ impl App {
             // pressed for another window. A held Esc closed every new window on launch.
             WindowEvent::KeyboardInput { is_synthetic: true, .. } => {}
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed {
+                // the repeats of the key that opened or closed the Rename card: a held Esc
+                // closed the window after the card, a held hotkey typed over the name
+                if self.card_key == Some(event.physical_key) && event.repeat {
+                    self.take_typed();
+                    return;
+                }
+                self.card_key = None;
+                let card = self.renaming();
+                if event.state == ElementState::Pressed && self.renaming() {
+                    self.field_key(el, &event);
+                } else if event.state == ElementState::Pressed {
                     let code = match event.physical_key {
                         PhysicalKey::Code(c) => Some(c),
                         _ => None,
@@ -5863,7 +6489,24 @@ impl App {
                     };
                     self.on_key(el, code, ch);
                 }
+                if card != self.renaming() {
+                    self.card_key = Some(event.physical_key);
+                }
             }
+            WindowEvent::Ime(ime) if self.renaming() => { self.take_typed(); self.with_field(|f| match ime {
+                winit::event::Ime::Commit(s) => {
+                    f.pre.clear();
+                    f.insert(&s);
+                }
+                winit::event::Ime::Preedit(s, _) => {
+                    // composing replaces the selected text at once, as typing does
+                    if f.pre.is_empty() && !s.is_empty() {
+                        f.remove_sel();
+                    }
+                    f.pre = s;
+                }
+                _ => f.pre.clear(),
+            }) }
             WindowEvent::CursorEntered { .. } => {
                 self.cursor_in = true;
                 self.request_redraw();
@@ -5898,10 +6541,15 @@ impl App {
                     (Some(i), Some(g)) => self.picker.on_check(&g, i, cx, cy, self.sf()),
                     _ => false,
                 };
-                if h != self.picker.hover || ch != self.picker.close_hover || kh != self.picker.check_hover || sh != self.picker.strip_hover {
+                let oh = match (h, self.picker_grid()) {
+                    (Some(i), Some(g)) => self.picker.on_open(&g, i, cx, cy, self.sf()),
+                    _ => false,
+                };
+                if h != self.picker.hover || ch != self.picker.close_hover || oh != self.picker.open_hover || kh != self.picker.check_hover || sh != self.picker.strip_hover {
                     self.picker.hover = h;
                     self.picker.close_hover = ch;
                     self.picker.check_hover = kh;
+                    self.picker.open_hover = oh;
                     self.picker.strip_hover = sh;
                     self.request_redraw();
                 }
@@ -5909,6 +6557,16 @@ impl App {
             WindowEvent::CursorMoved { position, .. } if self.modal.is_some() => {
                 self.cursor = (position.x, position.y);
                 let (x, y) = (position.x as f32, position.y as f32);
+                if self.renaming() {
+                    let on = self.rename.as_ref().is_some_and(|(f, _)| f.hit(x, y) || f.selecting);
+                    if let Some(w) = &self.window {
+                        w.set_cursor(if on { CursorIcon::Text } else { CursorIcon::Default });
+                    }
+                    if self.rename.as_ref().is_some_and(|(f, _)| f.selecting) {
+                        self.with_field(|f| f.drag(x));
+                        return;
+                    }
+                }
                 let h = self.modal_hits.iter().position(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3);
                 if h != self.modal_hover {
                     self.modal_hover = h;
@@ -5923,6 +6581,19 @@ impl App {
                     self.request_redraw();
                 }
                 self.on_cursor_moved();
+                // the button came up over another window, which got the message: no drag now
+                if self.drag.is_some() && left_is_up() {
+                    self.drop_drag();
+                }
+                // the first move after a click from outside: the drag starts here
+                if std::mem::take(&mut self.drag_stale) {
+                    if let Some((_, sp, _)) = self.drag {
+                        self.drag = Some(((position.x, position.y), sp, false));
+                    }
+                    if let Some((t, _)) = self.last_click {
+                        self.last_click = Some((t, (position.x, position.y)));
+                    }
+                }
                 if self.slider_drag {
                     self.slider_seek();
                     return;
@@ -5934,8 +6605,10 @@ impl App {
                 if let (true, Some((sc, sp, moved))) = (self.drag_rect, self.drag) {
                     let moved = moved || (position.x - sc.0).abs() + (position.y - sc.1).abs() > 4.0;
                     self.drag = Some((sc, sp, moved));
-                    if moved {
-                        self.zoom_rect = Some((sc, self.cursor));
+                    // the rectangle lives on the image only: started on the background it
+                    // draws nothing, and its far corner stops at the image's edge
+                    if moved && self.on_image(sc) {
+                        self.zoom_rect = Some((sc, self.clamp_to_image(self.cursor)));
                         if self.right_down {
                             self.right_used = true;
                         }
@@ -5971,7 +6644,9 @@ impl App {
                     } else if let Some(i) = self.picker_index_at_cursor() {
                         // the checkbox, or any cell in multi-select, toggles the cell
                         let on_box = self.picker_grid().is_some_and(|g| self.picker.on_check(&g, i, x, y, self.sf()));
-                        if on_box || self.picker.multi {
+                        if self.picker_grid().is_some_and(|g| self.picker.on_open(&g, i, x, y, self.sf())) {
+                            self.picker_open_behind(i);
+                        } else if on_box || self.picker.multi {
                             self.picker_toggle(i);
                         } else {
                             self.go_to(i);
@@ -5986,8 +6661,28 @@ impl App {
                 }
                 (MouseButton::Left, ElementState::Pressed) if self.modal.is_some() => {
                     let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+                    if self.renaming() && self.rename.as_ref().is_some_and(|(f, _)| f.hit(x, y)) {
+                        // the click that closed the field's menu changes nothing
+                        if !self.stale_click() {
+                            let shift = self.mods.shift_key();
+                            self.ime_finish();
+                            self.with_field(|f| f.press(x, shift));
+                        }
+                        return;
+                    }
                     if let Some(i) = self.modal_hits.iter().position(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3) {
                         self.modal_button(i);
+                    }
+                }
+                (MouseButton::Left, ElementState::Released) if self.renaming() => {
+                    if let Some((f, _)) = &mut self.rename {
+                        f.selecting = false;
+                    }
+                }
+                (MouseButton::Right, ElementState::Released) if self.renaming() => {
+                    let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+                    if self.rename.as_ref().is_some_and(|(f, _)| f.hit(x, y)) {
+                        self.show_menu(el, "field", x, y);
                     }
                 }
                 (_, _) if self.modal.is_some() => {}
@@ -6039,6 +6734,11 @@ impl App {
                     }
                     self.last_click = Some((now, self.cursor));
                     self.drag = Some((self.cursor, (self.view.pan_x, self.view.pan_y), false));
+                    // covered by another window, this one heard no moves: `cursor` is where the
+                    // pointer left. A click there drew a zoom box from that old point to the new
+                    // one, and the image zoomed in on a click that never moved
+                    self.drag_stale = !self.cursor_in;
+                    self.drag_at = Instant::now();
                     // pan when the image is bigger than the window, unless the right button is held
                     let pannable = self.layout.is_some_and(|l| l.sw > l.ww + 0.5 || l.sh > l.wh + 0.5);
                     self.drag_rect = self.right_down || !pannable;
@@ -6092,12 +6792,15 @@ impl App {
                         self.request_redraw();
                         return;
                     }
-                    if let Some(((sx, sy), _, moved)) = self.drag.take() {
+                    if let Some((_, _, moved)) = self.drag.take() {
                         let rect = self.drag_rect && moved;
                         self.drag_rect = false;
-                        self.zoom_rect = None;
+                        let zr = self.zoom_rect.take();
                         if rect {
-                            self.zoom_to_rect((sx, sy), self.cursor);
+                            // the rectangle as drawn, inside the image; none drawn, no zoom
+                            if let Some((a, b)) = zr.filter(|_| self.drag_at.elapsed() >= ZOOM_HOLD) {
+                                self.zoom_to_rect(a, b);
+                            }
                             self.request_redraw();
                             return;
                         }
@@ -6114,11 +6817,15 @@ impl App {
                         }
                     }
                 }
+                (MouseButton::Middle, ElementState::Pressed) if self.picker.open => self.picker_middle(),
                 (MouseButton::Middle, ElementState::Pressed) => self.mouse_bind(el, 1),
                 (MouseButton::Back, ElementState::Pressed) => self.mouse_bind(el, 3),
                 (MouseButton::Forward, ElementState::Pressed) => self.mouse_bind(el, 4),
                 _ => {}
             },
+            // a card is open: the image behind it stays. The wheel turned the page, and Rename
+            // then renamed a file no longer on screen
+            WindowEvent::MouseWheel { .. } | WindowEvent::PinchGesture { .. } if self.modal.is_some() => {}
             WindowEvent::MouseWheel { delta, .. } if self.picker.open => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * 90.0 * self.sf(),
@@ -6342,6 +7049,42 @@ impl App {
                 self.request_redraw();
             }
         }
+        // note the shown file once, to know it again if it is renamed before the next check
+        let noted = match (&self.current, &self.seen) {
+            (Some((e, _)), Some(s)) => e.fs_path() == s.path,
+            (None, _) => true,
+            _ => false,
+        };
+        if !noted {
+            self.seen = self.current.as_ref().and_then(|(e, _)| crate::rename::Seen::of(e.fs_path()));
+        }
+        // another image took the window (a drop, or the file was deleted): its card goes
+        if self.renaming() && self.rename.as_ref().is_some_and(|(_, p)| self.cur_entry().is_none_or(|e| e != Entry::File(p.clone()))) {
+            self.rename_end_file(false);
+        }
+        // an input method finished outside a key press (its list was clicked, the keyboard was
+        // switched): winit kept the old text as composing, ate the next Enter, and after a
+        // switch lost every letter. Turning it off and on clears that
+        #[cfg(target_os = "macos")]
+        if let (true, Some((f, _)), Some(w)) = (self.renaming(), &self.rename, &self.window) {
+            if f.pre.is_empty() && crate::mac::composing(w) {
+                w.set_ime_allowed(false);
+                w.set_ime_allowed(true);
+            }
+        }
+        // the Rename field's caret
+        let caret_at = match &self.rename {
+            Some((f, _)) if !self.occluded && self.renaming() => {
+                let on = f.caret_on();
+                let at = f.blink_at();
+                if on != self.caret_drawn {
+                    self.caret_drawn = on;
+                    self.request_redraw();
+                }
+                Some(at)
+            }
+            _ => None,
+        };
         // a file deleted outside the app is noticed within GONE_EVERY
         let gone_at = self.playlist.is_some().then(|| self.gone_at);
         if gone_at.is_some_and(|t| now >= t) {
@@ -6409,7 +7152,7 @@ impl App {
             self.unpainted = Some(now);
             self.request_redraw();
         }
-        [self.next_frame_at, self.toast.as_ref().map(|t| t.1), fade_at, gone_at, pinch_end, slide_at, ui_at, retry_at, self.fs_restore_at, hook_at, pinch_hook_at, occ_at, self.reveal_by]
+        [caret_at, self.next_frame_at, self.toast.as_ref().map(|t| t.1), fade_at, gone_at, pinch_end, slide_at, ui_at, retry_at, self.fs_restore_at, hook_at, pinch_hook_at, occ_at, self.reveal_by]
             .into_iter()
             .flatten()
             .min()
