@@ -11,7 +11,7 @@ use super::*;
 /// The action's id in bindings::ACTIONS.
 const HOLD_ZOOM: &str = "holdzoom";
 /// View movement per pixel of mouse movement: 1.0 is the same distance, 2.0 twice.
-const PAN_SPEED: f64 = 1.0;
+const PAN_SPEED: f64 = 2.0;
 /// Opacity of the notification background in percent (upstream's box is about 69).
 const BOX_PERCENT: u32 = 5;
 
