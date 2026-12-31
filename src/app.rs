@@ -4096,7 +4096,9 @@ impl App {
         if let Some((m, _)) = &self.toast {
             let lines = vec![m.clone()];
             let (pw, ph) = t.panel_size(&lines, px * 1.1);
-            t.faded_panel(c, ((cw - pw) / 2.0).round(), (ch * 0.78 - ph / 2.0).round(), &lines, px * 1.1);
+            // at the bottom edge, or just above the control bar while that shows
+            let floor = if show_bottom { bot_from as f32 } else { ch - 6.0 * sf };
+            t.faded_panel(c, ((cw - pw) / 2.0).round(), (floor - ph).round(), &lines, px * 1.1);
         }
         *self.text.borrow_mut() = Some(t);
     }

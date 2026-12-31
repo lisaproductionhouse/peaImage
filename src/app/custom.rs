@@ -4,7 +4,7 @@
 //! 1. Hold to zoom, as in FastStone MaxView (Settings > Mouse > Left button >
 //!    "Hold to Zoom 100%"): press on the image for 100% at that spot, move to look
 //!    around, let go to return.
-//! 2. Faint notifications, so they do not cover the picture.
+//! 2. Notifications with a faint background and clear text, so they cover little.
 
 use super::*;
 
@@ -12,10 +12,8 @@ use super::*;
 const HOLD_ZOOM: &str = "holdzoom";
 /// View movement per pixel of mouse movement: 1.0 is the same distance, 2.0 twice.
 const PAN_SPEED: f64 = 1.0;
-/// Strength of notifications in percent (100 is upstream's look).
-const NOTICE_PERCENT: u32 = 5;
-/// true: fade only "Move to Photo Folder", so other notices (errors too) stay readable.
-const FADE_ONLY_MOVE: bool = false;
+/// Opacity of the notification background in percent (upstream's box is about 69).
+const BOX_PERCENT: u32 = 5;
 
 /// The view as it was when the button went down.
 pub(super) struct Hold {
@@ -124,27 +122,28 @@ impl App {
     }
 }
 
+// app.rs no longer calls upstream's `panel`: name it here so that it raises no warning
+const _: () = {
+    let _ = Text::panel;
+};
+
 impl Text {
-    /// `panel` at NOTICE_PERCENT strength, so the picture shows through.
+    /// `panel` with a faint box and full-strength letters.
     pub(super) fn faded_panel(&mut self, c: &mut Canvas, x: f32, y: f32, lines: &[String], px: f32) {
-        if FADE_ONLY_MOVE && !lines.first().is_some_and(|l| l.starts_with("Move to Photo Folder")) {
-            self.panel(c, x, y, lines, px);
-            return;
-        }
-        // Draw as usual, then blend what changed back towards what was there. Whole
-        // rows, with room for letters that reach past the box.
-        let h = self.panel_size(lines, px).1;
-        let row = |v: f32| (v.max(0.0) as usize).min(c.h) * c.w;
-        let rows = row(y - px)..row(y + h + px);
-        let under = c.buf[rows.clone()].to_vec();
-        self.panel(c, x, y, lines, px);
-        let a = 255 * NOTICE_PERCENT.min(100) / 100;
-        for (p, &u) in c.buf[rows].iter_mut().zip(&under) {
-            if *p != u {
-                // letters come out opaque: over frosted glass, blend them onto the
-                // glass itself, or they would stay as solid shapes
-                *p = if render::is_glass(u) && !render::is_glass(*p) { render::over_glass(u, *p, a) } else { render::mix(u, *p, a) };
+        let (w, h) = self.panel_size(lines, px);
+        c.rect_alpha(x as i32, y as i32, w as i32, h as i32, 0x000000, 255 * BOX_PERCENT / 100);
+        // the same layout as `panel`
+        let (lh, pad) = (self.line_height(px), (px * 0.6).round());
+        let edge = (px / 16.0).round().max(1.0);
+        for (i, l) in lines.iter().enumerate() {
+            let (tx, ty) = (x + pad, y + pad + lh * i as f32);
+            // a thin dark outline keeps the white letters readable over bright pictures
+            for (dx, dy) in [(-edge, 0.0), (edge, 0.0), (0.0, -edge), (0.0, edge)] {
+                self.draw(c, tx + dx, ty + dy, l, px, 0x000000);
             }
+            // twice, so that the thin strokes stay white inside the outline
+            self.draw(c, tx, ty, l, px, 0xFFFFFF);
+            self.draw(c, tx, ty, l, px, 0xFFFFFF);
         }
     }
 }
